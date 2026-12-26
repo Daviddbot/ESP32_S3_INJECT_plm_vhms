@@ -162,22 +162,21 @@ static Bytes newBody(uint8_t marker, uint16_t pid) {    // FF FE (ACK) / FF FF (
     return b;
 }
 
-static void appendFrame(Bytes &out, Bytes body, bool badCrc) {
-    uint16_t crc = crc16Kermit(body.data(), body.size());
-    if (badCrc) crc ^= 0x0101;
+static void appendFrame(Bytes &out, Bytes body) {
+    const uint16_t crc = crc16Kermit(body.data(), body.size());
     body.push_back(crc & 0xFF);
     body.push_back(crc >> 8);
     const Bytes wire = slipEncode(body);
     out.insert(out.end(), wire.begin(), wire.end());
 }
 
-Bytes vhmsAnswer(const VhmsRequest &req, bool badCrc, int &unknown) {
+Bytes vhmsAnswer(const VhmsRequest &req, int &unknown) {
     Bytes out;
     unknown = 0;
     if (!req.crcOk) return out;
     if (req.op != 0x0200 && req.op != 0xC214 && req.op != 0xC2E0) return out;
 
-    appendFrame(out, newBody(0xFE, req.pid), false);
+    appendFrame(out, newBody(0xFE, req.pid));
 
     if (req.op == 0xC214) {
         Bytes b = newBody(0xFF, req.pid);
@@ -187,7 +186,7 @@ Bytes vhmsAnswer(const VhmsRequest &req, bool badCrc, int &unknown) {
             while (*s) b.push_back((uint8_t)*s++);
             b.push_back(0);
         }
-        appendFrame(out, b, false);
+        appendFrame(out, b);
     } else if (req.op == 0xC2E0) {
         Bytes b = newBody(0xFF, req.pid);
         b.insert(b.end(), 6, 0);
@@ -202,7 +201,7 @@ Bytes vhmsAnswer(const VhmsRequest &req, bool badCrc, int &unknown) {
             b.push_back((u >> 8) & 0xFF);
             b.push_back(u & 0xFF);
         }
-        appendFrame(out, b, badCrc);
+        appendFrame(out, b);
     }
     return out;
 }

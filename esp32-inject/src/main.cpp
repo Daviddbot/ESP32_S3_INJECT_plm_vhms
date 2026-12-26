@@ -9,7 +9,6 @@
 #include "web_page.h"
 
 static const char *AP_SSID = "HD785-INJECT";
-static const char *AP_PASS = "hd785inject";     // minimal 8 karakter
 
 static const uint32_t PLM_BAUD = 9600;
 static const uint32_t VHMS_BAUD = 19200;
@@ -17,26 +16,23 @@ static const uint32_t NAK_WINDOW_MS = 800;
 static const size_t LOG_MAX_BYTES = 24000;
 
 enum Mode : uint8_t { MODE_VHMS, MODE_PLM };
-enum VhmsScenario : uint8_t { VHMS_NORMAL, VHMS_SILENT, VHMS_BADCRC, VHMS_STOPAFTER };
-enum PlmScenario : uint8_t { PLM_NORMAL, PLM_LINKTEST, PLM_BADBCC, PLM_DUPLICATE, PLM_TRUNCATED };
 static const char *const MODE_NAMES[] = {"vhms", "plm"};
-static const char *const VHMS_NAMES[] = {"Normal", "Silent", "BadCrc", "StopAfter"};
-static const char *const PLM_NAMES[] = {"Normal", "LinkTest", "BadBcc", "Duplicate", "Truncated"};
+enum PlmResult : uint8_t { PLM_NONE, PLM_OK, PLM_FAILED };
 
-enum CommandType : uint8_t { CMD_MODE, CMD_VHMS, CMD_PLM_START, CMD_PLM_STOP };
+enum CommandType : uint8_t { CMD_MODE, CMD_VHMS_ENABLE, CMD_PLM_START, CMD_PLM_STOP };
 struct Command { CommandType type; uint8_t choice; uint32_t a, b; };
 
 // Dipakai bersama task simulator dan web server, dijaga gLock
 struct State {
     Mode mode = MODE_VHMS;
-    VhmsScenario vhms = VHMS_NORMAL;
-    PlmScenario plm = PLM_NORMAL;
+    bool vhmsOn = true;
+    PlmResult plmResult = PLM_NONE;
     bool plmRunning = false;
     uint32_t plmDone = 0, plmTotal = 0;
     uint32_t rxBytes = 0, txBytes = 0;
-    uint32_t requests = 0, answers = 0, crcErrors = 0, naks = 0;
-    uint32_t lastRxMs = 0;
-    bool rxSeen = false;
+    uint32_t requests = 0, answers = 0, crcErrors = 0, plmSent = 0;
+    uint32_t lastReqMs = 0;             // request VHMS valid terakhir
+    bool reqSeen = false;
 };
 struct LogLine { uint32_t seq; String text; };
 
@@ -103,7 +99,7 @@ static String toHex(const Bytes &b) {
 // ==================== Task simulator ====================
 
 static SlipDecoder slip;
-static uint32_t stopAfterMs = 0, vhmsSince = 0;
+static bool infoAnswered = false;               // machine_info terkirim, menunggu perangkat lanjut
 static uint32_t plmIntervalMs = 0, plmNextAt = 0;
 
 static Bytes readRs232() {
@@ -112,8 +108,6 @@ static Bytes readRs232() {
     if (!rx.empty()) {
         Guard g;
         gState.rxBytes += rx.size();
-        gState.lastRxMs = millis();
-        gState.rxSeen = true;
     }
     return rx;
 }
@@ -130,7 +124,7 @@ static void openRs232(Mode mode) {
     rs232.setRxBufferSize(2048);
     rs232.begin(baud, SERIAL_8N1, RS232_RX_PIN, RS232_TX_PIN);
     slip.reset();
-    vhmsSince = millis();
+    infoAnswered = false;
     logLine(String("== Mode ") + (mode == MODE_VHMS ? "VHMS" : "PLM") + ", " + baud + " 8N1");
 }
 
@@ -140,17 +134,17 @@ static void handleVhmsFrame(const Bytes &frame) {
         logLine("RX frame terlalu pendek: " + toHex(frame));
         return;
     }
-    VhmsScenario sc;
+    bool on;
     {
         Guard g;
-        sc = gState.vhms;
+        on = gState.vhmsOn;
         gState.requests++;
-        if (!req.crcOk) gState.crcErrors++;
+        if (req.crcOk) { gState.lastReqMs = millis(); gState.reqSeen = true; }
+        else           gState.crcErrors++;
     }
-    const bool quiet = sc == VHMS_SILENT || (sc == VHMS_STOPAFTER && millis() - vhmsSince > stopAfterMs);
     int unknown = 0;
     Bytes answer;
-    if (!quiet) answer = vhmsAnswer(req, sc == VHMS_BADCRC, unknown);
+    if (on) answer = vhmsAnswer(req, unknown);
     if (!answer.empty()) {              // jawab dulu, baru menulis log
         writeRs232(answer);
         Guard g;
@@ -160,12 +154,24 @@ static void handleVhmsFrame(const Bytes &frame) {
     char head[96];
     snprintf(head, sizeof(head), "RX %02X %02X pid=%u crcOk=%s names=%u", req.op >> 8, req.op & 0xFF, req.pid,
              req.crcOk ? "True" : "False", (unsigned)req.names.size());
-    String msg = head;
-    if (unknown) msg += String(" (") + unknown + " sensor tak dikenal, dijawab 0)";
-    logLine(msg);
-    if (!answer.empty()) logLine(String("TX ") + answer.size() + " B: " + toHex(answer));
-    else if (quiet)      logLine("-- tidak dijawab (skenario)");
-    else                 logLine("-- tidak dijawab (CRC salah atau perintah tak dikenal)");
+    logLine(head);
+    if (answer.empty()) {
+        logLine(on ? "!! tidak dijawab: CRC salah atau perintah tak dikenal" : "-- tidak dijawab: inject berhenti");
+        return;
+    }
+    logLine(String("TX ") + answer.size() + " B: " + toHex(answer));
+    if (req.op == 0xC214) {
+        infoAnswered = true;
+        logLine("OK machine_info terkirim");
+    } else if (req.op == 0xC2E0) {
+        if (infoAnswered) {             // perangkat hanya lanjut ke sini bila machine_info diterima
+            infoAnswered = false;
+            logLine("OK BERHASIL: machine_info diterima perangkat, VHMS terhubung");
+        }
+        String msg = String("OK ") + req.names.size() + " data sensor terkirim";
+        if (unknown) msg += String(" (") + unknown + " nama tak dikenal, diisi 0)";
+        logLine(msg);
+    }
 }
 
 // Kirim lalu dengarkan balasan. True = NAK diterima.
@@ -181,39 +187,39 @@ static bool plmSend(const Bytes &b) {
         vTaskDelay(pdMS_TO_TICKS(5));
     }
     if (!rx.empty()) logLine("RX " + toHex(rx));
-    const bool nak = plmHasNak(rx);
-    if (nak) { Guard g; gState.naks++; }
-    return nak;
+    return plmHasNak(rx);
 }
 
-static void plmSendWithRetry(const Bytes &frame) {
-    for (int attempt = 0; attempt <= 2; attempt++) {
-        if (!plmSend(frame)) return;
-        logLine(attempt < 2 ? "   NAK -> kirim ulang" : "!! masih NAK setelah 2x kirim ulang");
-    }
-}
-
-static void plmExpectNak(const Bytes &b, const char *what) {
-    if (plmSend(b)) logLine(String("OK NAK diterima (") + what + "): koneksi dua arah berfungsi");
-    else            logLine("!! tidak ada NAK: cek kabel, TX/RX, GND");
-}
-
-static void plmCycle(PlmScenario sc, uint32_t index) {
+// Perangkat hanya membalas bila frame ditolak, jadi kabel lepas terlihat seperti sukses.
+// Karena itu frame dengan BCC salah dikirim dulu: balasan NAK membuktikan perangkat mendengar.
+static bool plmCycle(uint32_t index) {
     struct tm t;
     { Guard g; int ms; t = nowLocked(ms); }
     const PlmTime stamp = {t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min};
     const Bytes frame = plmDummyFrame((int)index, stamp);
 
-    if (sc == PLM_BADBCC || sc == PLM_LINKTEST) {
-        Bytes bad = frame;
-        bad.back() ^= 0xFF;
-        plmExpectNak(bad, "BCC salah");
-        if (sc == PLM_LINKTEST) return;         // tanpa frame valid
-    } else if (sc == PLM_TRUNCATED) {
-        plmExpectNak(Bytes(frame.begin(), frame.begin() + 21), "frame putus");
+    logLine("-- Cek koneksi (frame uji, BCC sengaja salah)");
+    Bytes probe = frame;
+    probe.back() ^= 0xFF;
+    if (!plmSend(probe)) {
+        logLine("!! GAGAL: perangkat tidak menjawab, data tidak dikirim. Cek kabel RS232-1, TX/RX, GND");
+        return false;
     }
-    plmSendWithRetry(frame);
-    if (sc == PLM_DUPLICATE) plmSendWithRetry(frame);
+    logLine("OK perangkat menjawab, mengirim data");
+
+    for (int attempt = 0; attempt <= 2; attempt++) {
+        if (!plmSend(frame)) {
+            const unsigned pld = 880 + 7 * index;
+            char msg[96];
+            snprintf(msg, sizeof(msg), "OK BERHASIL: siklus %u, muatan %u.%u t diterima perangkat",
+                     (unsigned)index + 1, pld / 10, pld % 10);
+            logLine(msg);
+            return true;
+        }
+        if (attempt < 2) logLine("-- ditolak (NAK), kirim ulang");
+    }
+    logLine("!! GAGAL: data ditolak perangkat 3 kali");
+    return false;
 }
 
 static void runCommand(const Command &c) {
@@ -229,32 +235,29 @@ static void runCommand(const Command &c) {
         openRs232(mode);
         break;
     }
-    case CMD_VHMS: {
-        { Guard g; gState.vhms = (VhmsScenario)c.choice; }
-        stopAfterMs = c.a * 1000;
-        vhmsSince = millis();
-        logLine(String("== Skenario VHMS: ") + VHMS_NAMES[c.choice] +
-                (c.choice == VHMS_STOPAFTER ? String(" ") + c.a + " dtk" : String("")));
+    case CMD_VHMS_ENABLE: {
+        { Guard g; gState.vhmsOn = c.choice; }
+        logLine(c.choice ? "== Inject VHMS dimulai, menunggu request perangkat" : "== Inject VHMS dihentikan");
         break;
     }
     case CMD_PLM_START: {
         {
             Guard g;
             if (gState.mode != MODE_PLM || gState.plmRunning) return;
-            gState.plm = (PlmScenario)c.choice;
+            gState.plmResult = PLM_NONE;
             gState.plmRunning = true;
             gState.plmDone = 0;
             gState.plmTotal = c.a;
         }
         plmIntervalMs = c.b * 1000;
         plmNextAt = millis();
-        logLine(String("== PLM mulai: ") + PLM_NAMES[c.choice] + ", " + c.a + " siklus, jeda " + c.b + " dtk");
+        logLine(String("== Inject PLM dimulai: ") + c.a + " siklus, jeda " + c.b + " dtk");
         break;
     }
     case CMD_PLM_STOP: {
         bool was;
         { Guard g; was = gState.plmRunning; gState.plmRunning = false; }
-        if (was) logLine("== PLM dihentikan");
+        if (was) logLine("== Inject PLM dihentikan");
         break;
     }
     }
@@ -270,16 +273,17 @@ static void simTask(void *) {
         { Guard g; s = gState; }
 
         if (s.mode == MODE_PLM && s.plmRunning && (int32_t)(millis() - plmNextAt) >= 0) {
-            plmCycle(s.plm, s.plmDone);
+            const bool ok = plmCycle(s.plmDone);
             bool finished;
             {
                 Guard g;
-                gState.plmDone++;
-                finished = gState.plmDone >= gState.plmTotal;
+                gState.plmResult = ok ? PLM_OK : PLM_FAILED;
+                if (ok) { gState.plmDone++; gState.plmSent++; }
+                finished = !ok || gState.plmDone >= gState.plmTotal;
                 if (finished) gState.plmRunning = false;
             }
             plmNextAt = millis() + plmIntervalMs;
-            if (finished) logLine("== PLM selesai");
+            if (finished) logLine("== Inject PLM selesai");
         }
 
         const Bytes rx = readRs232();
@@ -339,11 +343,11 @@ static void handleState() {
         const State &s = gState;
         char buf[420];
         snprintf(buf, sizeof(buf),
-                 "{\"boot\":%u,\"mode\":\"%s\",\"vhms\":\"%s\",\"running\":%s,\"done\":%u,\"total\":%u,"
-                 "\"rx\":%u,\"tx\":%u,\"requests\":%u,\"answers\":%u,\"crcErrors\":%u,\"naks\":%u,\"lastRx\":%ld,\"lines\":[",
-                 gBootId, MODE_NAMES[s.mode], VHMS_NAMES[s.vhms], s.plmRunning ? "true" : "false", s.plmDone, s.plmTotal,
-                 s.rxBytes, s.txBytes, s.requests, s.answers, s.crcErrors, s.naks,
-                 s.rxSeen ? (long)((millis() - s.lastRxMs) / 1000) : -1L);
+                 "{\"boot\":%u,\"mode\":\"%s\",\"vhmsOn\":%s,\"running\":%s,\"done\":%u,\"total\":%u,"
+                 "\"rx\":%u,\"tx\":%u,\"requests\":%u,\"answers\":%u,\"crcErrors\":%u,\"plmSent\":%u,\"plmResult\":%u,\"lastReq\":%ld,\"lines\":[",
+                 gBootId, MODE_NAMES[s.mode], s.vhmsOn ? "true" : "false", s.plmRunning ? "true" : "false", s.plmDone, s.plmTotal,
+                 s.rxBytes, s.txBytes, s.requests, s.answers, s.crcErrors, s.plmSent, (unsigned)s.plmResult,
+                 s.reqSeen ? (long)((millis() - s.lastReqMs) / 1000) : -1L);
         out += buf;
         uint32_t last = since;
         bool first = true;
@@ -381,22 +385,20 @@ static void handleMode() {
 }
 
 static void handleVhms() {
-    const int sc = findName(VHMS_NAMES, server.arg("scenario"));
-    uint32_t sec = 0;
-    if (sc < 0 || !numberArg("stop", 1, 86400, sec)) return replyError(400, "parameter VHMS tidak valid");
-    enqueue({CMD_VHMS, (uint8_t)sc, sec, 0});
+    const String on = server.arg("on");
+    if (on != "0" && on != "1") return replyError(400, "parameter VHMS tidak valid");
+    enqueue({CMD_VHMS_ENABLE, (uint8_t)(on == "1"), 0, 0});
 }
 
 static void handlePlmStart() {
-    const int sc = findName(PLM_NAMES, server.arg("scenario"));
     uint32_t count = 0, interval = 0;
-    if (sc < 0 || !numberArg("count", 1, 1000, count) || !numberArg("interval", 1, 86400, interval))
+    if (!numberArg("count", 1, 1000, count) || !numberArg("interval", 1, 86400, interval))
         return replyError(400, "parameter PLM tidak valid");
     bool ready, clock;
     { Guard g; ready = gState.mode == MODE_PLM && !gState.plmRunning; clock = gClockSet; }
     if (!clock) return replyError(409, "jam belum sinkron, muat ulang halaman");
     if (!ready) return replyError(409, "mode bukan PLM atau pengiriman masih berjalan");
-    enqueue({CMD_PLM_START, (uint8_t)sc, count, interval});
+    enqueue({CMD_PLM_START, 0, count, interval});
 }
 
 void setup() {
@@ -406,7 +408,7 @@ void setup() {
     gBootId = esp_random();
 
     WiFi.mode(WIFI_AP);
-    if (WiFi.softAP(AP_SSID, AP_PASS))
+    if (WiFi.softAP(AP_SSID))
         logLine(String("== WiFi ") + AP_SSID + ", buka http://" + WiFi.softAPIP().toString());
     else
         logLine("!! WiFi AP gagal dimulai");

@@ -38,4 +38,4 @@ Bytes slipEncode(const Bytes &raw);
 bool vhmsParse(const Bytes &frame, VhmsRequest &req);
 // Jawaban lengkap (ACK + DATA). Kosong bila CRC request salah atau op tidak dikenal.
 // 'unknown' = jumlah nama sensor yang tidak ada di tabel (dijawab 0).
-Bytes vhmsAnswer(const VhmsRequest &req, bool badCrc, int &unknown);
+Bytes vhmsAnswer(const VhmsRequest &req, int &unknown);

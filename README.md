@@ -142,10 +142,19 @@ Ganti `COMx` dengan port yang benar. Untuk ESP32-S3, ganti `esp32dev` dengan `es
 
 ### Pemakaian
 
-1. Sambungkan HP atau laptop ke WiFi `HD785-INJECT`, password `hd785inject`.
+1. Sambungkan HP atau laptop ke WiFi `HD785-INJECT` (tanpa password). Siapa pun di sekitar alat bisa membuka halaman ini, jadi matikan ESP32 jika tidak dipakai.
 2. Buka `http://192.168.4.1`.
-3. Pilih menu **VHMS** atau **PLM**. Setiap kali menyala, ESP32 kembali ke VHMS skenario `Normal` dan langsung menjawab request perangkat.
-4. Untuk PLM, mulai dengan **Tes koneksi: hanya frame rusak**. Skenario ini tidak mengirim frame valid. Hasil yang benar: `OK NAK diterima`.
+3. Pilih menu:
+   - **VHMS** (default setiap kali menyala): data dikirim otomatis setiap kali perangkat meminta. Tombol **Hentikan inject** membuat simulator diam.
+   - **PLM**: isi jumlah siklus dan jeda, lalu tekan **Inject data**. Sebelum setiap siklus, simulator mengirim satu frame uji yang sengaja rusak untuk memastikan perangkat menjawab. Log perangkat akan mencatat `frame failed BCC` satu kali per siklus, dan itu normal.
+4. Lihat hasilnya di serial monitor:
+
+| Pesan | Arti |
+|---|---|
+| `OK BERHASIL: machine_info diterima perangkat, VHMS terhubung` | VHMS tersambung |
+| `OK 52 data sensor terkirim` | Request data sensor sudah dijawab (jumlah mengikuti permintaan perangkat) |
+| `OK BERHASIL: siklus 1, muatan 88.0 t diterima perangkat` | Data PLM diterima |
+| `!! GAGAL: perangkat tidak menjawab` | Data PLM tidak dikirim. Cek kabel RS232-1, TX/RX, GND |
 
 Serial monitor di halaman web menampilkan data masuk dan keluar dalam hex. Log yang sama keluar lewat USB pada 115200 baud. Jam untuk data PLM diambil dari browser saat halaman dibuka.
 
